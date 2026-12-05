@@ -1,69 +1,145 @@
-MEKA
-====
+# MekaPS5
 
-- Homepage: http://www.smspower.org/meka
-- Forum: http://www.smspower.org/forums/f7-MEKA
+Porte do emulador **[MEKA](http://www.smspower.org/meka)** para **PlayStation 5 com jailbreak** (etaHEN), empacotado como **título nativo de home PS5** (FSELF assinado) — com ícone, fundo de seleção e tela de carregamento próprios.
 
-Latest Beta Windows binaries:
-- https://github.com/ocornut/meka/releases
-- Also may want to follow this thread: http://www.smspower.org/forums/13019
+É um player enxuto ("só jogar"): seleção de ROM, vídeo, controle (DualSense) e som. As ferramentas de debug/GUI/editor de memória do Meka original ficam de fora.
 
-MEKA is a multi-machine emulator. The following machines are supported by MEKA:
+**Máquinas suportadas pelo núcleo do Meka:** Sega Master System (SMS), Game Gear (GG), SG-1000 / SC-3000, ColecoVision, entre outras.
 
-- Sega Game 1000 (SG-1000)
-- Sega Computer 3000 (SC-3000)
-- Sega Super Control Station (SF-7000)
-- Sega Mark III (+ FM Unit)
-- Sega Master System (SMS)
-- Sega Game Gear (GG)
-- ColecoVision (COLECO)
-- Othello Multivision (OMV)
+> ⚠️ Projeto para consoles com jailbreak, para uso com ROMs **que você mesmo possui**. Nenhuma ROM ou BIOS é distribuída neste repositório.
 
-Along with a wide range of peripherals and exotic games support. 
+---
 
-MEKA should compile for MS-Windows, GNU/Linux and OSX (older versions support MS-DOS).
+## Estado atual
 
-MEKA was started in 1998 and first released on April 3rd 1999. It was my first major C project, so the codebase is old, ugly and messy! It is still being updated sometimes.
+| Área | Situação |
+|------|----------|
+| Boot do título (FSELF) | ✅ sem crashes |
+| Entrada (DualSense via `scePad`) | ✅ funciona em runtime |
+| Vídeo | ✅ apresentação **nativa via `sceVideoOut`** (o backend de framebuffer do SDL não funciona em título FSELF nativo) |
+| Seletor de ROM | ✅ lê de `/data/MekaPS5/roms` (FTP) + bundle |
+| Som | ⏳ em validação |
+| Música de abertura (snd0.at9) | ⏳ pendente (arquivo ≤ 2 MiB com loop) |
 
-In spite of its old age and very clunky technology, MEKA is among the most exhaustive Sega 8-bit emulator in term of coverage of obscure games, peripherals. And also provide competent debugging and reverse engineering tools. It is still maintained for those purpose but doesn't has much use for the average player. 
+---
 
-Credits
--------
-(old pre-github credits from meka.txt)
- 
-```
-Omar Cornut (Bock): Main development, coordination
-Marat Fayzullin (RST38H): Zilog Z80 CPU emulation core. Implemented with modifications in MEKA.
-Mitsutaka Okazaki: Software Yamaha 2413 emulator (EMU2413).
-Maxim: Software PSG emulator.
-Hiromitsu Shioya (Hiro-shi): Original sound engine (now obsolete).
-Ulrich Cordes: FDC765 emulator for SF-7000. Implemented with modifications by Marc Le Douarain.
-Valerie Tching (Kittie): Initial version of the Memory Editor.
-Johan Euphrosine (Proppy): GNU/Linux+OSX tweaks.
-DJRobX: Blitters and video improvements, HQ2X interface.
-Maxim Stephin (MaxSt): HQ2X graphics filter.
-Dirk Stevens: Eagle graphics filter.
-```
+## Requisitos
 
-Clone
------
+### Para jogar
+- PS5 com jailbreak e **etaHEN**.
+- **ShadowMountPlus** para registrar o título (ver [`INSTALL_PS5.md`](INSTALL_PS5.md)).
+- Cliente **FTP** para copiar arquivos ao console.
+- Suas **ROMs** (e, opcionalmente, BIOS).
 
-```
-git clone --recursive https://github.com/ocornut/meka.git meka
+### Para compilar
+- **Docker**.
+- Conexão com a internet no primeiro build (o pipeline baixa o SDK e as bibliotecas pacbrew).
+
+---
+
+## Compilar
+
+O build usa duas imagens Docker: a do SDK (`ps5-payload-sdk` + clang/lld-18) e a do pipeline FSELF (ninja etc.).
+
+**1. Construir as imagens** (uma vez):
+
+```bash
+docker build -t meka-ps5-sdk:latest   -f Dockerfile.ps5-sdk   .
+docker build -t meka-ps5-fself:latest -f Dockerfile.ps5-fself .
 ```
 
-Build
------
+**2. Compilar o título** (a partir da raiz do repositório):
 
-- Windows: Using Visual Studio 2022 (free community edition is ok), open `meka/srcs/projects/msvc/Meka.sln` and build. The project is setup to grab dependencies (Allegro, Nasm) using Nuget.
-- Linux: `cd meka/srcs ; make`
-- OSX: `cd meka/srcs ; make` or open `meka/srcs/projects/xcode` with xcode (may be not up to date)
+```bash
+# Windows (Git Bash) — ajuste o caminho do repositório:
+MSYS_NO_PATHCONV=1 docker run --rm \
+  -v "$(pwd)":/work \
+  -w /work/_vendor/bbr/ps5-native-app-boilerplate-main \
+  meka-ps5-fself:latest \
+  bash -c 'make app'
+```
 
-This project is looking for Linux and OSX maintainers.
+No **primeiro** build, o boilerplate baixa automaticamente suas dependências para `_vendor/bbr/ps5-native-app-boilerplate-main/.deps/` (SDK + pacbrew, ~1,3 GB — **não** versionadas).
 
-Gallery
--------
+**Saída:**
+- `_vendor/bbr/ps5-native-app-boilerplate-main/dist/PPSA99923/` — pasta do título (`eboot.bin`, `sce_module/`, `sce_sys/`, `assets/`).
+- `_vendor/bbr/ps5-native-app-boilerplate-main/dist/PPSA99923.zip` — o mesmo, compactado para instalar.
 
-![Debugger Screenshot](http://www.smspower.org/forums/files/meka_080_wip_debugger_823.png)
+> `titleId`: **PPSA99923** · nome: **MekaPS5**.
 
-![Debugger Screenshot](http://www.smspower.org/meka/gallery/meka072-wip-sagaia.png)
+---
+
+## Instalar e jogar
+
+Passo a passo completo em [`INSTALL_PS5.md`](INSTALL_PS5.md). Resumo:
+
+1. Por FTP, copie a pasta `PPSA99923/` para **`/data/homebrew/PPSA99923/`** no console.
+2. Registre o título com o **ShadowMountPlus**.
+3. Copie suas ROMs (ver abaixo) e abra o MekaPS5 pela home.
+
+### ROMs e BIOS (não versionadas)
+
+As ROMs e BIOS **não estão no repositório** (direito autoral). Forneça as suas:
+
+- **ROMs:** copie por FTP para **`/data/MekaPS5/roms`** (a pasta é criada no primeiro boot). O seletor lê desta pasta — não é preciso reempacotar o título para trocar de jogo. Extensões: `.sms .gg .sg .sc .col .rom .zip .mv .bin`.
+- **BIOS (opcional):** as imagens de BIOS do Meka (`rom_sms.rom`, `rom_smsj.rom`, `rom_coleco.rom`, `rom_sf7000.rom`) vão em `meka/Data/` antes de compilar, se você precisar delas.
+
+### Controles (DualSense)
+
+| Ação | Botão |
+|------|-------|
+| Mover / D-pad | D-pad ou analógico esquerdo |
+| Botão 1 | Cross (ou Square) |
+| Botão 2 | Circle (ou Triangle) |
+| Start / Pause | Options |
+| Reset | L1 + R1 |
+
+---
+
+## Estrutura do projeto
+
+```
+meka/srcs/                      Núcleo do Meka + camada PS5 (guardada por MEKA_SDL2)
+  platform/sdl2/                PAL: vídeo (sceVideoOut), input (scePad),
+                                seletor de ROM, áudio, logger, stubs
+_vendor/bbr/ps5-native-app-boilerplate-main/
+                                Boilerplate FSELF (BlackBearRevived), onde o build roda
+  app/                          Cópia sincronizada das fontes do player
+Dockerfile.ps5-sdk              Imagem do SDK (clang/lld-18 + ps5-payload-sdk)
+Dockerfile.ps5-fself            Imagem do pipeline FSELF
+PORTING_PS5.md                  Notas do porte (fatias, decisões técnicas)
+INSTALL_PS5.md                  Instalação no console
+```
+
+---
+
+## Diagnóstico
+
+Sem acesso a klog/TCP, o player grava um log em **`/data/MekaPS5/mekaps5_log.txt`** (baixável por FTP), com os passos de vídeo (`[video/ps5]`), input (`[pad]`) e seletor (`[sel]`). Útil para investigar tela preta ou falha de carregamento.
+
+---
+
+## Créditos
+
+**Porte PS5:** Fernando Peralta (com assistência de IA).
+
+**Boilerplate FSELF:** [ps5-native-app-boilerplate](https://github.com/) da BlackBearReloaded/BlackBearRevived (GPL-3.0). Pesquisa de input validada em device: `ps5-native-gamepad-input-research`.
+
+**MEKA (núcleo do emulador):**
+
+```
+Omar Cornut (Bock): Desenvolvimento principal, coordenação
+Marat Fayzullin (RST38H): Núcleo de emulação do Z80
+Mitsutaka Okazaki: Emulador Yamaha 2413 (EMU2413)
+Maxim: Emulador de PSG
+Ulrich Cordes / Marc Le Douarain: FDC765 (SF-7000)
+DJRobX, Maxim Stephin (MaxSt), Dirk Stevens: blitters e filtros de vídeo
+```
+
+Meka original: <http://www.smspower.org/meka> · <https://github.com/ocornut/meka>
+
+---
+
+## Licença
+
+O código do MEKA segue a licença do projeto original (ver `meka/`). O boilerplate FSELF é **GPL-3.0-or-later** (ver `_vendor/bbr/ps5-native-app-boilerplate-main/LICENSE`).
