@@ -1,0 +1,91 @@
+# ============================================================================
+# Meka (upstream)
+# ============================================================================
+# User data
+meka/Debug
+meka/Music
+meka/Saves
+meka/Screenshots
+
+# Builds
+meka/Dist
+
+# Developer data
+meka/objs
+meka/meka
+meka/meka.cfg
+meka/meka.dsk
+meka/meka.fdb
+meka/meka
+meka/mekaw.cfg
+meka/mekaw.exe
+meka/mekaw.ilk
+meka/smsid.exe
+meka/smsid.ilk
+meka/srcs/obj
+meka/srcs/projects/msvc/Meka.ncb
+meka/srcs/projects/msvc/.vs
+meka/srcs/projects/msvc/packages/
+meka/libs/allegro
+meka/libs/allegro_deps
+allegro.log
+imgui.ini
+*.opensdf
+*.sdf
+*.suo
+*.ipch
+.vs/
+*.vc.db
+*.user
+.*.swp
+*~
+.*~
+
+# ============================================================================
+# MekaPS5 (porte PS5) — nao versionar dependencias, artefatos nem ROMs
+# ============================================================================
+
+# SDK / toolchain / dependencias baixadas (enormes; reproduziveis)
+_vendor/**/.deps/
+.deps/
+_vendor/dl/
+
+# Saidas de build (FSELF, pacotes, logs)
+_vendor/**/build/
+_vendor/**/dist/
+build/
+dist/
+out_ps5/
+*.self
+*.prx.sig
+eboot.bin
+eboot.elf
+meka_ps5.elf
+build_*.log
+*.log
+
+# Objetos / intermediarios
+*.o
+*.obj
+*.a.tmp
+
+# Estado de ferramentas locais
+.claude/
+.claude-flow/
+node_modules/
+__pycache__/
+*.pyc
+
+# ROMs e BIOS (direito autoral — fornecer localmente / por FTP, nunca versionar)
+*.sms
+*.gg
+*.sg
+*.sc
+*.col
+*.rom
+*.mv
+*.bin
+**/assets/roms/
+**/Data/*.rom
+meka/Data/
+roms/

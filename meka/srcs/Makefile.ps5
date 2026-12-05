@@ -1,0 +1,182 @@
+#------------------------------------------------------
+# MEKA — Makefile do player PS5 (homebrew ELF)
+#------------------------------------------------------
+# Build MINIMO ("so jogar") do Meka para PS5 desbloqueado, usando o
+# ps5-payload-sdk (clang cross) + SDL2 (pacbrew). Compila o nucleo de
+# emulacao portatil + a camada PAL (platform/sdl2/*), com -DMEKA_SDL2.
+#
+# EXCLUIDOS deste build (usam Allegro/GUI, descartados no player):
+#   - GUI do Meka (gui*, g_*, desktop, skin*, textbox, app_*)
+#   - debugger (debug, debugger, debughelper, datadump)
+#   - editor de FM (sound/fmeditor)
+#   - camada allegro4to5 (so faz sentido com a lib Allegro)
+#
+# NOTA (porte as cegas): o nucleo retido ainda chama algumas funcoes da
+# GUI/debugger (ex.: gamebox_resize_all, Inputs_Check_GUI, MemoryViewers_*).
+# Esses simbolos vao aparecer como "undefined reference" no PRIMEIRO link.
+# O linker e a fonte autoritativa do que falta — resolva cada um guardando
+# a chamada sob #ifndef MEKA_SDL2 no nucleo, ou adicionando um stub vazio
+# em platform/sdl2/stubs_gui.cpp (ver Fatia 7 no PORTING_PS5.md).
+#------------------------------------------------------
+# Uso:
+#   export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk   # ajuste ao seu SDK
+#   make -f Makefile.ps5
+#------------------------------------------------------
+
+#------------------------------------------------------
+# Toolchain (ps5-payload-sdk)
+#------------------------------------------------------
+# O ps5-payload-sdk exporta PS5_PAYLOAD_SDK e um toolchain prospero.
+# Se o seu SDK tiver o include de toolchain, ele define CC/CXX/LD/etc.
+ifndef PS5_PAYLOAD_SDK
+$(error Defina PS5_PAYLOAD_SDK apontando para a raiz do ps5-payload-sdk)
+endif
+
+# Inclui o toolchain do SDK se existir (define CC, CXX, LD, CFLAGS base...).
+# Comente esta linha e preencha CC/CXX manualmente se o seu SDK nao tiver.
+-include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
+
+# Fallbacks caso o include acima nao defina o compilador.
+CXX    ?= $(PS5_PAYLOAD_SDK)/bin/prospero-clang++
+CC     ?= $(PS5_PAYLOAD_SDK)/bin/prospero-clang
+LINKER ?= $(CXX)
+
+EXE = meka_ps5.elf
+OD  = obj_ps5
+
+#------------------------------------------------------
+# SDL2 + zlib (pacbrew), via o pkg-config do SDK (PKG_CONFIG vem do prospero.mk).
+#------------------------------------------------------
+PKG_CONFIG  ?= $(PS5_PAYLOAD_SDK)/bin/prospero-pkg-config
+SDL2_CFLAGS := $(shell $(PKG_CONFIG) --cflags sdl2 2>/dev/null)
+SDL2_LIBS   := $(shell $(PKG_CONFIG) --libs   sdl2 2>/dev/null)
+ZLIB_CFLAGS := $(shell $(PKG_CONFIG) --cflags zlib 2>/dev/null)
+ZLIB_LIBS   := $(shell $(PKG_CONFIG) --libs   zlib 2>/dev/null)
+
+#------------------------------------------------------
+# Definicoes e includes
+#------------------------------------------------------
+DEFINES  = -DMEKA_SDL2 -D__PS5__ -DARCH_UNIX
+INCLUDES = -I. $(SDL2_CFLAGS) $(ZLIB_CFLAGS)
+
+# Flags de compilacao (release). O prospero-clang ja injeta -target/sysroot.
+CXXFLAGS += -O3 -ffast-math -fomit-frame-pointer -fno-strict-aliasing
+CXXFLAGS += -Wall -Wno-ignored-optimization-argument -Wno-deprecated-register -Wno-register
+# C++17 (clang-18) removeu a palavra-chave 'register', muito usada no nucleo antigo
+# (Z80, etc). Neutralizamos via macro — sem efeito semantico no codigo gerado.
+CXXFLAGS += -Dregister=
+CXXFLAGS += $(INCLUDES) $(DEFINES)
+
+# Bibliotecas de link (SDL2 + libs Sce* do sistema + zlib).
+LIB = $(SDL2_LIBS) $(ZLIB_LIBS)
+
+#------------------------------------------------------
+# Lista de objetos do PLAYER (reduzida)
+#------------------------------------------------------
+# CPU (sem debugger)
+OBJ_CPU   = $(OD)/machine.o $(OD)/cpu.o $(OD)/z80marat.a
+
+# Video logico + present (fskipper ja convertido)
+OBJ_VIDEO = $(OD)/video.o $(OD)/video_m2.o $(OD)/video_m5.o $(OD)/video_c.o \
+            $(OD)/vdp.o $(OD)/palette.o $(OD)/effects.o $(OD)/fskipper.o
+
+# Emulacao / maquina
+OBJ_EMU   = $(OD)/mainloop.o $(OD)/ioports.o $(OD)/commport.o $(OD)/vmachine.o \
+            $(OD)/bios.o $(OD)/country.o $(OD)/bmemory.o $(OD)/mappers.o \
+            $(OD)/eeprom.o $(OD)/beam.o $(OD)/tvtype.o
+
+# Input (fisico convertido para SDL_GameController em inputs_u/inputs_i)
+# inputs_c.o EXCLUIDO (applet de config = GUI); simbolos usados ficam em stubs_gui.
+OBJ_INP   = $(OD)/inputs.o $(OD)/inputs_f.o $(OD)/inputs_i.o \
+            $(OD)/inputs_t.o $(OD)/inputs_u.o $(OD)/lightgun.o $(OD)/periph.o \
+            $(OD)/rapidfir.o $(OD)/tvoekaki.o $(OD)/glasses.o $(OD)/sk1100.o
+
+# Features (ROM DB, saves, patch...)
+OBJ_FEAT  = $(OD)/checksum.o $(OD)/db.o $(OD)/vlfn.o $(OD)/patch.o $(OD)/saves.o
+
+# Misc (sem allegro4to5)
+OBJ_MISC  = $(OD)/misc.o $(OD)/build.o $(OD)/fonts.o $(OD)/file.o $(OD)/data.o \
+            $(OD)/tools.o $(OD)/keyinfo.o $(OD)/drivers.o $(OD)/message.o \
+            $(OD)/capture.o $(OD)/errors.o $(OD)/sdsc.o $(OD)/setup.o \
+            $(OD)/libmisc.o $(OD)/libparse.o
+
+OBJ_CFG   = $(OD)/config.o
+
+# Som (sem fmeditor) + geradores + EMU2413
+OBJ_SOUND = $(OD)/sound/sound.o $(OD)/sound/s_misc.o $(OD)/sound/sound_logging.o \
+            $(OD)/sound/psg.o $(OD)/sound/wav.o $(OD)/sound/vgm.o $(OD)/sound/fmunit.o \
+            $(OD)/sound/emu2413/emu2413.o $(OD)/sound/emu2413/mekaintf.o
+
+# Maquinas
+OBJ_MACH  = $(OD)/sg1ksc3k.o $(OD)/sf7000.o $(OD)/coleco.o $(OD)/fdc765.o
+
+# ZIP
+OBJ_ZIP   = $(OD)/unzip.o
+
+# Blit (present via PAL)
+OBJ_BLIT  = $(OD)/blit.o $(OD)/blitintf.o $(OD)/hq2x.o
+
+# Camada PAL (SDL2) — fontes novos do porte
+OBJ_PAL   = $(OD)/platform/sdl2/pal_video.o $(OD)/platform/sdl2/video_sdl2.o \
+            $(OD)/platform/sdl2/pal_input.o $(OD)/platform/sdl2/pal_audio.o
+
+# Stubs para simbolos de GUI/applets ainda referenciados pelo nucleo retido.
+OBJ_PAL += $(OD)/platform/sdl2/stubs_gui.o
+
+OBJ_MEKA = $(OD)/meka.o $(OBJ_CPU) $(OBJ_VIDEO) $(OBJ_EMU) $(OBJ_INP) \
+           $(OBJ_FEAT) $(OBJ_MISC) $(OBJ_CFG) $(OBJ_SOUND) $(OBJ_MACH) \
+           $(OBJ_ZIP) $(OBJ_BLIT) $(OBJ_PAL)
+
+#------------------------------------------------------
+# Regra de link
+#------------------------------------------------------
+all: makedir $(EXE)
+
+$(EXE): $(OBJ_MEKA)
+	$(LINKER) $(LDFLAGS) -o $@ $(OBJ_MEKA) $(LIB)
+
+#------------------------------------------------------
+# Regras de compilacao
+#------------------------------------------------------
+# Z80 Marat (compilado como um unico .a-objeto, como no Makefile original)
+$(OD)/z80marat.a: z80marat/Z80.cpp z80marat/Z80.h
+	$(CXX) $(CXXFLAGS) -c z80marat/Z80.cpp -o $@
+
+$(OD)/%.o: %.cpp
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(OD)/%.o: %.c
+	$(CC) $(CXXFLAGS) -x c -c $< -o $@
+
+$(OD)/sound/%.o: sound/%.cpp
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(OD)/sound/emu2413/%.o: sound/emu2413/%.cpp
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(OD)/platform/sdl2/%.o: platform/sdl2/%.cpp
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+#------------------------------------------------------
+# Diretorios de saida
+#------------------------------------------------------
+makedir:
+	-mkdir -p $(OD)
+	-mkdir -p $(OD)/sound
+	-mkdir -p $(OD)/sound/emu2413
+	-mkdir -p $(OD)/platform/sdl2
+
+#------------------------------------------------------
+# Limpeza
+#------------------------------------------------------
+clean:
+	-rm -f $(OD)/*.o $(OD)/*.a
+	-rm -f $(OD)/sound/*.o
+	-rm -f $(OD)/sound/emu2413/*.o
+	-rm -f $(OD)/platform/sdl2/*.o
+	-rm -f $(EXE)
+
+.PHONY: all makedir clean
+#------------------------------------------------------
+# EOF
+#------------------------------------------------------

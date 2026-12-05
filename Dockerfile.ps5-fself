@@ -1,0 +1,7 @@
+# Imagem derivada: adiciona as ferramentas que o pipeline FSELF (BlackBearRevived) exige.
+FROM meka-ps5-sdk:latest
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ninja-build ccache git xxd \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /work

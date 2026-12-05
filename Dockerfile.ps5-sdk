@@ -1,0 +1,32 @@
+# Imagem de build do ps5-payload-sdk para compilar o Meka (player PS5).
+# Base Ubuntu 24.04 (traz clang-18 / lld-18 nos repositorios).
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Dependencias do SDK (clang-18/lld-18 + utilitarios) e make para o nosso build.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        bash clang-18 lld-18 llvm-18 \
+        wget unzip ca-certificates make pkg-config \
+        python3 python3-pyelftools socat \
+    && rm -rf /var/lib/apt/lists/*
+
+# Nomes "sem versao" caso o prospero.mk espere clang/clang++/ld.lld/llvm-config.
+RUN ln -sf /usr/bin/clang-18        /usr/bin/clang    && \
+    ln -sf /usr/bin/clang++-18      /usr/bin/clang++  && \
+    ln -sf /usr/bin/ld.lld-18       /usr/bin/ld.lld   && \
+    ln -sf /usr/bin/llvm-config-18  /usr/bin/llvm-config
+
+# Baixa e instala o SDK pre-compilado em /opt/ps5-payload-sdk.
+RUN wget -q https://github.com/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip \
+    && unzip -q -d /opt ps5-payload-sdk.zip \
+    && rm ps5-payload-sdk.zip
+
+ENV PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
+
+# Bibliotecas do alvo (pacbrew): SDL2, zlib, etc. Extrai sobre /opt/ps5-payload-sdk.
+RUN wget -q https://github.com/ps5-payload-dev/pacbrew-repo/releases/latest/download/ps5-payload-dev.tar.gz \
+    && tar xzf ps5-payload-dev.tar.gz -C / \
+    && rm ps5-payload-dev.tar.gz
+
+WORKDIR /work
