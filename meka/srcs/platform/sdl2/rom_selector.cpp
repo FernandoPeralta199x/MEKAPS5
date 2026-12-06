@@ -1,8 +1,14 @@
 //-----------------------------------------------------------------------------
 // MEKA PS5 - platform/sdl2/rom_selector.cpp
-// Seletor minimo de ROM (menu SDL2) para o player PS5.
-// Desenha num buffer RGB565 e apresenta via PAL_VideoPresent; navega por
-// D-pad/setas, confirma com Cross/Enter. So compila sob -DMEKA_SDL2.
+// Front-end do player PS5: tela HOME tematica (fundo 1920x1080 assado do
+// mockup, desenhado como RGB565 e apresentado pelo PAL) + subtelas desenhadas
+// (BIBLIOTECA/lista de ROMs, SOBRE, "em breve"). Navega por D-pad/setas,
+// confirma com Cross, volta com Circle. So compila sob -DMEKA_SDL2.
+//
+// Pipeline de video (ver pal_video.cpp): PAL_VideoPresent recebe um buffer
+// RGB565 e escala preservando aspecto com escala INTEIRA. 1920x1080 -> 1x,
+// preenche a tela 1:1 (fundo fotografico nitido). O menu da HOME ja vem
+// "assado" na imagem; aqui so desenhamos o realce do item selecionado.
 //-----------------------------------------------------------------------------
 #ifdef MEKA_SDL2
 
@@ -16,17 +22,45 @@
 #include "ps5_log.h"
 
 #include <dirent.h>
+#include <stdio.h>
 #include <string.h>
 #include <strings.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <errno.h>
+
+// opendir/readdir retornam vazio e getdents() -> -1 neste titulo nativo. Vamos
+// SONDAR, em runtime, qual chamada da libc enumera diretorio e usar essa.
+extern "C" {
+    int sceKernelOpen(const char* path, int flags, int mode);
+    int sceKernelClose(int fd);
+    int getdirentries(int fd, char* buf, int nbytes, long* basep);
+}
+#ifndef O_DIRECTORY
+#define O_DIRECTORY 0x00020000
+#endif
+
+// Metodo de enumeracao de diretorio descoberto por sondagem (0 = ainda nao).
+static int g_dir_method = 0;
+
+// Le um bloco de entradas de diretorio pelo metodo dado. Retorna bytes (>0),
+// 0 no fim, <0 em erro.
+static int dir_read(int method, int fd, char* buf, int n, long* base)
+{
+    switch (method)
+    {
+    case 1: return getdents(fd, buf, n);
+    case 2: return getdirentries(fd, buf, n, base);
+    default: return -1;
+    }
+}
 
 //-----------------------------------------------------------------------------
 // Fonte 8x8 (font8x8_basic, dominio publico) - bit 0 = pixel mais a esquerda.
 //-----------------------------------------------------------------------------
 static const unsigned char kFont[128][8] = {
-    // 0x00..0x1F: nao imprimiveis
     [0x20]={0,0,0,0,0,0,0,0},
     [0x21]={0x18,0x3C,0x3C,0x18,0x18,0x00,0x18,0x00},
     [0x22]={0x36,0x36,0x00,0x00,0x00,0x00,0x00,0x00},
@@ -125,47 +159,74 @@ static const unsigned char kFont[128][8] = {
 };
 
 //-----------------------------------------------------------------------------
-// Buffer de desenho (RGB565). Apresentado escalado pelo PAL.
+// Framebuffer de desenho (RGB565), 1920x1080 (1:1 na tela via PAL).
 //-----------------------------------------------------------------------------
-#define SEL_W 640
-#define SEL_H 360
-static uint16_t s_fb[SEL_W * SEL_H];
+#define FB_W 1920
+#define FB_H 1080
+static uint16_t* s_fb = NULL;   // buffer de trabalho
+static uint16_t* s_bg = NULL;   // fundo HOME assado (RGB565)
 
-// Pasta gravavel (o usuario larga ROMs por FTP aqui, sem reempacotar o titulo).
+// Pasta gravavel (ROMs por FTP, sem reempacotar) e pasta empacotada.
 #define ROMS_DIR_DATA   "/data/MekaPS5/roms"
-// Pasta read-only empacotada no bundle (ROMs que vierem no pacote).
 #define ROMS_DIR_BUNDLE "/app0/assets/roms"
+#define BG_HOME_PATH    "/app0/assets/ui/bg_home.bin"
 #define MAX_ROMS   256
 #define NAME_MAX_  128
 #define PATH_MAX_  320
 
 struct RomEntry {
-    char name[NAME_MAX_];   // nome de exibicao (basename)
-    char path[PATH_MAX_];   // caminho completo para Load_ROM
+    char name[NAME_MAX_];
+    char path[PATH_MAX_];
 };
 static RomEntry s_roms[MAX_ROMS];
 static int      s_count = 0;
 
-static inline void put_px(int x, int y, uint16_t c)
-{
-    if ((unsigned)x < SEL_W && (unsigned)y < SEL_H)
-        s_fb[y * SEL_W + x] = c;
-}
+//-----------------------------------------------------------------------------
+// Cores RGB565
+//-----------------------------------------------------------------------------
+#define C_BG       0x0841   // fundo liso (fallback)
+#define C_TITLE    0xFFFF   // branco
+#define C_TEXT     0xBDF7   // cinza claro
+#define C_SUB      0x8E7C   // azul acinzentado
+#define C_CYAN     0x07FF   // ciano (realce)
+#define C_CYAN_DIM 0x045F   // ciano fraco (glow externo)
+#define C_RED      0xF9A6   // vermelho (SAIR)
+#define C_SEL_BG   0x18E6   // azul escuro (linha selecionada da lista)
+#define C_GREEN    0x2FEC   // verde (ATUALIZAR)
 
+//-----------------------------------------------------------------------------
+// Desenho basico
+//-----------------------------------------------------------------------------
 static void fill(uint16_t c)
 {
-    for (int i = 0; i < SEL_W * SEL_H; i++)
+    for (int i = 0; i < FB_W * FB_H; i++)
         s_fb[i] = c;
 }
 
 static void fill_rect(int x, int y, int w, int h, uint16_t c)
 {
+    if (w <= 0 || h <= 0) return;
     for (int yy = 0; yy < h; yy++)
+    {
+        int py = y + yy;
+        if ((unsigned)py >= FB_H) continue;
         for (int xx = 0; xx < w; xx++)
-            put_px(x + xx, y + yy, c);
+        {
+            int px = x + xx;
+            if ((unsigned)px < FB_W)
+                s_fb[py * FB_W + px] = c;
+        }
+    }
 }
 
-// Desenha um caractere na escala S.
+static void rect_outline(int x, int y, int w, int h, int t, uint16_t c)
+{
+    fill_rect(x, y, w, t, c);              // topo
+    fill_rect(x, y + h - t, w, t, c);      // base
+    fill_rect(x, y, t, h, c);              // esquerda
+    fill_rect(x + w - t, y, t, h, c);      // direita
+}
+
 static void draw_char(int x, int y, char ch, uint16_t c, int s)
 {
     unsigned uc = (unsigned char)ch;
@@ -175,10 +236,8 @@ static void draw_char(int x, int y, char ch, uint16_t c, int s)
     {
         unsigned char bits = g[row];
         for (int col = 0; col < 8; col++)
-        {
             if (bits & (1u << col))
                 fill_rect(x + col * s, y + row * s, s, s, c);
-        }
     }
 }
 
@@ -192,8 +251,47 @@ static void draw_text(int x, int y, const char* str, uint16_t c, int s)
     }
 }
 
+static void blit_bg(void)
+{
+    if (s_bg) memcpy(s_fb, s_bg, (size_t)FB_W * FB_H * sizeof(uint16_t));
+    else      fill(C_BG);
+}
+
+static inline void present(void)
+{
+    PAL_VideoPresent(s_fb, FB_W, FB_H, FB_W * 2);
+}
+
+// Aloca os buffers e carrega o fundo HOME (ou cai para fundo liso).
+static bool ensure_buffers(void)
+{
+    if (!s_fb) s_fb = (uint16_t*)malloc((size_t)FB_W * FB_H * sizeof(uint16_t));
+    if (!s_bg) s_bg = (uint16_t*)malloc((size_t)FB_W * FB_H * sizeof(uint16_t));
+    if (!s_fb || !s_bg)
+    {
+        MekaPS5_Logf("[sel] FALHA malloc dos buffers 1920x1080");
+        return false;
+    }
+
+    const size_t want = (size_t)FB_W * FB_H * sizeof(uint16_t);
+    FILE* f = fopen(BG_HOME_PATH, "rb");
+    if (f)
+    {
+        size_t n = fread(s_bg, 1, want, f);
+        fclose(f);
+        MekaPS5_Logf("[sel] fundo %s: %zu/%zu bytes", BG_HOME_PATH, n, want);
+        if (n == want) return true;
+    }
+    else
+    {
+        MekaPS5_Logf("[sel] fundo %s ausente; usando fundo liso", BG_HOME_PATH);
+    }
+    for (int i = 0; i < FB_W * FB_H; i++) s_bg[i] = C_BG;
+    return true;
+}
+
 //-----------------------------------------------------------------------------
-// Varredura de ROMs
+// Varredura de ROMs (identica a versao validada)
 //-----------------------------------------------------------------------------
 static bool ext_ok(const char* name)
 {
@@ -211,7 +309,6 @@ static int cmp_names(const void* a, const void* b)
     return strcasecmp(((const RomEntry*)a)->name, ((const RomEntry*)b)->name);
 }
 
-// Ja existe uma entrada com este nome? (evita duplicar ROM presente nas 2 pastas)
 static bool name_already_listed(const char* name)
 {
     for (int i = 0; i < s_count; i++)
@@ -220,32 +317,84 @@ static bool name_already_listed(const char* name)
     return false;
 }
 
-// Varre um diretorio e acrescenta as ROMs encontradas (com caminho completo).
+static int parse_block(const char* dir, const char* buf, int n)
+{
+    int raw = 0, pos = 0;
+    while (pos + 8 <= n)
+    {
+        uint16_t reclen; memcpy(&reclen, buf + pos + 4, sizeof(reclen));
+        const uint8_t namlen = (uint8_t)buf[pos + 7];
+        const char*   nm     = buf + pos + 8;
+        if (reclen == 0) break;
+
+        char name[NAME_MAX_];
+        int ln = (namlen < NAME_MAX_ - 1) ? namlen : (NAME_MAX_ - 1);
+        memcpy(name, nm, (size_t)ln);
+        name[ln] = '\0';
+        raw++;
+
+        if (name[0] != '.' && ext_ok(name) && !name_already_listed(name)
+            && s_count < MAX_ROMS)
+        {
+            strncpy(s_roms[s_count].name, name, NAME_MAX_ - 1);
+            s_roms[s_count].name[NAME_MAX_ - 1] = '\0';
+            snprintf(s_roms[s_count].path, PATH_MAX_, "%s/%s", dir, name);
+            s_count++;
+        }
+        pos += reclen;
+    }
+    return raw;
+}
+
 static void scan_dir(const char* dir)
 {
-    DIR* d = opendir(dir);
-    if (!d) return;
-    struct dirent* e;
-    while ((e = readdir(d)) != NULL && s_count < MAX_ROMS)
+    char buf[4096];
+    long base = 0;
+    int  fd = -1, r = 0, method = g_dir_method;
+
+    if (method == 0)
     {
-        if (e->d_name[0] == '.') continue;
-        if (!ext_ok(e->d_name)) continue;
-        if (name_already_listed(e->d_name)) continue;
-        strncpy(s_roms[s_count].name, e->d_name, NAME_MAX_ - 1);
-        s_roms[s_count].name[NAME_MAX_ - 1] = '\0';
-        snprintf(s_roms[s_count].path, PATH_MAX_, "%s/%s", dir, e->d_name);
-        s_count++;
+        for (int m = 1; m <= 2; m++)
+        {
+            fd = sceKernelOpen(dir, O_RDONLY | O_DIRECTORY, 0);
+            if (fd < 0) { MekaPS5_Logf("[sel] open(%s) fd=%d", dir, fd); return; }
+            base = 0;
+            errno = 0;
+            r = dir_read(m, fd, buf, (int)sizeof(buf), &base);
+            MekaPS5_Logf("[sel] sonda metodo %d em %s -> r=%d errno=%d", m, dir, r, errno);
+            if (r > 0) { method = m; g_dir_method = m; break; }
+            sceKernelClose(fd); fd = -1;
+        }
+        if (method == 0)
+        {
+            MekaPS5_Logf("[sel] nenhum metodo de dir funcionou em %s", dir);
+            return;
+        }
     }
-    closedir(d);
+    else
+    {
+        fd = sceKernelOpen(dir, O_RDONLY | O_DIRECTORY, 0);
+        if (fd < 0) { MekaPS5_Logf("[sel] open(%s) fd=%d", dir, fd); return; }
+        base = 0;
+        r = dir_read(method, fd, buf, (int)sizeof(buf), &base);
+    }
+
+    int raw = 0;
+    while (r > 0)
+    {
+        raw += parse_block(dir, buf, r);
+        base = 0;
+        r = dir_read(method, fd, buf, (int)sizeof(buf), &base);
+    }
+    MekaPS5_Logf("[sel] %s: metodo=%d, %d entradas (total ROMs=%d)", dir, method, raw, s_count);
+    sceKernelClose(fd);
 }
 
 static void scan_roms(void)
 {
     s_count = 0;
-    // Garante a pasta gravavel (para o usuario largar ROMs por FTP).
     mkdir("/data/MekaPS5", 0777);
     mkdir(ROMS_DIR_DATA, 0777);
-    // Prioriza a pasta gravavel (FTP); depois acrescenta as empacotadas.
     scan_dir(ROMS_DIR_DATA);
     scan_dir(ROMS_DIR_BUNDLE);
     if (s_count > 1)
@@ -253,120 +402,258 @@ static void scan_roms(void)
 }
 
 //-----------------------------------------------------------------------------
-// Cores RGB565
+// Leitura de input (borda de subida) - helper
 //-----------------------------------------------------------------------------
-#define C_BG     0x0841   // cinza-azulado escuro
-#define C_TITLE  0xFFE0   // amarelo
-#define C_TEXT   0xBDF7   // cinza claro
-#define C_SEL_BG 0x051F   // azul
-#define C_SEL_TX 0xFFFF   // branco
-#define C_DIM    0x7BEF   // cinza medio
+struct Pad {
+    int up, down, cross, circle, triangle, start;
+};
 
-static void render(int sel, int top)
+static void read_pad(Pad* p)
 {
-    fill(C_BG);
-    draw_text(40, 24, "MekaPS5", C_TITLE, 4);
-    draw_text(40, 70, "Selecione um jogo", C_TEXT, 2);
+    PAL_InputUpdate();
+    p->up       = PAL_InputDigital(0, PAL_PAD_UP);
+    p->down     = PAL_InputDigital(0, PAL_PAD_DOWN);
+    p->cross    = PAL_InputDigital(0, PAL_PAD_BUTTON1);
+    p->triangle = PAL_InputDigital(0, PAL_PAD_TRIANGLE);
+    p->start    = PAL_InputDigital(0, PAL_PAD_START);
+    // Circle direto (PAL_PAD_CIRCLE), sem mascarar via BUTTON2: evita borda
+    // falsa ao soltar Triangle mantendo Circle pressionado.
+    p->circle   = PAL_InputDigital(0, PAL_PAD_CIRCLE);
+}
 
-    const int list_y  = 110;
-    const int row_h   = 30;
-    const int visible = (SEL_H - list_y - 30) / row_h;
-
-    for (int i = 0; i < visible && (top + i) < s_count; i++)
-    {
-        int idx = top + i;
-        int y = list_y + i * row_h;
-        if (idx == sel)
-        {
-            fill_rect(24, y - 4, SEL_W - 48, row_h, C_SEL_BG);
-            draw_text(40, y, s_roms[idx].name, C_SEL_TX, 2);
-        }
-        else
-        {
-            draw_text(40, y, s_roms[idx].name, C_TEXT, 2);
-        }
-    }
-
-    draw_text(40, SEL_H - 26, "D-pad = mover   Cross = jogar", C_DIM, 2);
+static bool pump_quit(void)
+{
+    SDL_Event ev;
+    while (SDL_PollEvent(&ev))
+        if (ev.type == SDL_QUIT) return true;
+    return false;
 }
 
 //-----------------------------------------------------------------------------
-// Loop principal do seletor
+// Carrega a ROM escolhida e retorna (o jogo assume a partir daqui).
 //-----------------------------------------------------------------------------
-int MekaPS5_SelectAndLoadROM(void)
+static void load_rom(int idx)
 {
-    MekaPS5_Logf("[sel] MekaPS5_SelectAndLoadROM inicio");
+    snprintf(g_env.Paths.MediaImageFile, sizeof(g_env.Paths.MediaImageFile),
+             "%s", s_roms[idx].path);
+    MekaPS5_Logf("[sel] carregando ROM: %s", g_env.Paths.MediaImageFile);
+    Load_ROM(LOAD_MODE_COMMANDLINE, true);
+}
+
+//-----------------------------------------------------------------------------
+// Subtela: BIBLIOTECA (lista de ROMs). Fundo liso para legibilidade.
+// Retorna: >=0 indice escolhido | -1 voltar (Circle) | -2 sair (Options)
+//-----------------------------------------------------------------------------
+static int run_rom_list(void)
+{
     scan_roms();
-    MekaPS5_Logf("[sel] scan_roms: %d ROM(s) (%s + %s)", s_count, ROMS_DIR_DATA, ROMS_DIR_BUNDLE);
+    MekaPS5_Logf("[sel] BIBLIOTECA: %d ROM(s)", s_count);
 
-    // Garante a janela/renderer do PAL ANTES de apresentar. Sem isto a janela
-    // so seria criada ao iniciar um jogo (Video_ChangeVideoMode), e o seletor
-    // (que roda antes) apresentaria em nada -> tela preta.
-    VideoSDL2_EnsureDisplay();
-    MekaPS5_Logf("[sel] VideoSDL2_EnsureDisplay retornou");
-
-    // Input via scePad cru (PAL). PAL_InputInit() ja foi chamado por
-    // Inputs_Init() antes deste seletor.
-    PAL_VideoSetSourceSize(SEL_W, SEL_H, PAL_PIXFMT_RGB565);
-    MekaPS5_Logf("[sel] source size %dx%d definido; entrando no loop", SEL_W, SEL_H);
-
-    if (s_count == 0)
-    {
-        // Sem ROMs: mostra aviso por alguns segundos e desiste.
-        // Sem ROMs: mostra onde largar os jogos (via FTP) e mantem na tela.
-        // Nao desiste sozinho: so sai no Options (START), para dar tempo de ler.
-        int prev_start = 0;
-        while (true)
-        {
-            fill(C_BG);
-            draw_text(40, 110, "Nenhuma ROM encontrada.", C_TITLE, 2);
-            draw_text(40, 150, "Copie ROMs por FTP para:", C_TEXT, 2);
-            draw_text(40, 180, ROMS_DIR_DATA, C_SEL_TX, 2);
-            draw_text(40, 230, "(.sms .gg .sg .col .zip ...)", C_DIM, 2);
-            draw_text(40, SEL_H - 26, "Options = sair", C_DIM, 2);
-            PAL_VideoPresent(s_fb, SEL_W, SEL_H, SEL_W * 2);
-            SDL_Delay(16);
-
-            SDL_Event ev;
-            while (SDL_PollEvent(&ev))
-                if (ev.type == SDL_QUIT) return 1;
-
-            PAL_InputUpdate();
-            const int st = PAL_InputDigital(0, PAL_PAD_START);
-            if (st && !prev_start) return 1;
-            prev_start = st;
-        }
-    }
-
+    const int list_y  = 200, row_h = 70, fs = 3;
+    const int visible = (FB_H - list_y - 110) / row_h;
     int sel = 0, top = 0;
-    const int list_y = 110, row_h = 30;
-    const int visible = (SEL_H - list_y - 30) / row_h;
 
-    // Edge-detection + auto-repeat para navegacao com o D-pad/analogico.
-    int  prev_up = 0, prev_down = 0, prev_btn = 0;
-    int  hold_dir = 0;      // -1 cima, +1 baixo, 0 nada
-    int  hold_frames = 0;
+    // Semeia o estado anterior com a leitura atual: assim o Cross/Options ainda
+    // pressionado que ABRIU esta tela nao conta como nova borda (senao a lista
+    // confirmaria a 1a ROM no mesmo frame). So aceita apos soltar e repressionar.
+    Pad seed; read_pad(&seed);
+    int prev_up = seed.up, prev_down = seed.down, prev_cross = seed.cross;
+    int prev_tri = seed.triangle, prev_circle = seed.circle, prev_start = seed.start;
+    int hold_dir = 0, hold_frames = 0;
     const int REPEAT_DELAY = 24, REPEAT_RATE = 6;
 
-    bool chosen = false;
     while (true)
     {
-        // Mantem a fila de eventos do SDL viva (fechar app, foco, etc.).
-        SDL_Event ev;
-        while (SDL_PollEvent(&ev))
-            if (ev.type == SDL_QUIT) return 1;
+        if (pump_quit()) return -2;
 
-        PAL_InputUpdate();
-        const int up   = PAL_InputDigital(0, PAL_PAD_UP);
-        const int down = PAL_InputDigital(0, PAL_PAD_DOWN);
-        const int btn  = PAL_InputDigital(0, PAL_PAD_BUTTON1)
-                      || PAL_InputDigital(0, PAL_PAD_START);
+        Pad pad; read_pad(&pad);
 
-        // Navegacao: borda de subida + auto-repeat enquanto segura.
+        // Triangle = re-escanear (apos copiar ROMs por FTP).
+        if (pad.triangle && !prev_tri)
+        {
+            MekaPS5_Logf("[sel] BIBLIOTECA: atualizar");
+            scan_roms();
+            if (sel >= s_count) sel = s_count - 1;
+            if (sel < 0) sel = 0;
+            top = 0;
+        }
+        // Circle = voltar para a HOME.
+        if (pad.circle && !prev_circle) { prev_circle = pad.circle; return -1; }
+        // Options = sair do app.
+        if (pad.start && !prev_start) return -2;
+
+        if (s_count > 0)
+        {
+            int step = 0;
+            if (pad.up && !prev_up)        { step = -1; hold_dir = -1; hold_frames = 0; }
+            else if (pad.down && !prev_down){ step = +1; hold_dir = +1; hold_frames = 0; }
+            else if ((hold_dir < 0 && pad.up) || (hold_dir > 0 && pad.down))
+            {
+                if (++hold_frames >= REPEAT_DELAY
+                    && ((hold_frames - REPEAT_DELAY) % REPEAT_RATE) == 0)
+                    step = hold_dir;
+            }
+            else hold_dir = 0;
+
+            if (step) sel += step;
+            if (sel < 0) sel = s_count - 1;
+            if (sel >= s_count) sel = 0;
+            if (sel < top) top = sel;
+            if (sel >= top + visible) top = sel - visible + 1;
+
+            if (pad.cross && !prev_cross)
+            {
+                MekaPS5_Logf("[sel] BIBLIOTECA: escolhido %d (%s)", sel, s_roms[sel].name);
+                return sel;
+            }
+        }
+
+        prev_up = pad.up; prev_down = pad.down; prev_cross = pad.cross;
+        prev_tri = pad.triangle; prev_circle = pad.circle; prev_start = pad.start;
+
+        // Desenho
+        fill(C_BG);
+        draw_text(60, 46, "BIBLIOTECA", C_CYAN, 5);
+        if (s_count == 0)
+        {
+            draw_text(60, 240, "NENHUMA ROM ENCONTRADA", C_TITLE, 4);
+            draw_text(60, 330, "Copie ROMs por FTP para:", C_TEXT, 3);
+            draw_text(60, 390, ROMS_DIR_DATA, C_CYAN, 3);
+            draw_text(60, 470, "(.sms .gg .sg .col .zip ...)", C_SUB, 2);
+            draw_text(60, FB_H - 70, "Triangle: atualizar    Circle: voltar", C_SUB, 3);
+        }
+        else
+        {
+            draw_text(60, 140, ROMS_DIR_DATA, C_SUB, 2);
+            for (int i = 0; i < visible && (top + i) < s_count; i++)
+            {
+                int idx = top + i;
+                int y = list_y + i * row_h;
+                if (idx == sel)
+                {
+                    fill_rect(40, y - 10, FB_W - 80, row_h - 8, C_SEL_BG);
+                    rect_outline(40, y - 10, FB_W - 80, row_h - 8, 2, C_CYAN);
+                    draw_text(70, y, s_roms[idx].name, C_TITLE, fs);
+                }
+                else
+                {
+                    draw_text(70, y, s_roms[idx].name, C_TEXT, fs);
+                }
+            }
+            draw_text(60, FB_H - 70,
+                      "Cross: jogar   Triangle: atualizar   Circle: voltar", C_SUB, 3);
+        }
+
+        present();
+        SDL_Delay(16);
+    }
+}
+
+//-----------------------------------------------------------------------------
+// Subtela generica de informacao (SOBRE / "em breve"). Circle/Cross volta.
+//-----------------------------------------------------------------------------
+// Retorna 0 ao fechar normalmente (Circle/Cross/Options) ou -2 em SDL_QUIT.
+static int info_screen(const char* title, const char* const* lines, int nlines)
+{
+    // Semeia com a leitura atual: o Cross que abriu a tela nao a fecha na hora.
+    Pad seed; read_pad(&seed);
+    int prev_circle = seed.circle, prev_cross = seed.cross, prev_start = seed.start;
+    while (true)
+    {
+        if (pump_quit()) return -2;
+        Pad pad; read_pad(&pad);
+        if ((pad.circle && !prev_circle) || (pad.cross && !prev_cross)
+            || (pad.start && !prev_start))
+            return 0;
+        prev_circle = pad.circle; prev_cross = pad.cross; prev_start = pad.start;
+
+        fill(C_BG);
+        draw_text(60, 46, title, C_CYAN, 5);
+        for (int i = 0; i < nlines; i++)
+            draw_text(60, 180 + i * 56, lines[i] ? lines[i] : "", C_TEXT, 3);
+        draw_text(60, FB_H - 70, "Circle: voltar", C_SUB, 3);
+        present();
+        SDL_Delay(16);
+    }
+}
+
+static int screen_sobre(void)
+{
+    static const char* const lines[] = {
+        "MEKAPS5 - v0.9 beta (build 13)",
+        "",
+        "Nucleo: MEKA (SMS / GG / SG-1000 / ColecoVision)",
+        "Plataforma: PS5 (etaHEN) - FSELF nativo",
+        "Video: sceVideoOut 1920x1080 RGBA8",
+        "Entrada: DualSense (scePad)",
+        "titleId: PPSA99923",
+        "ROMs: /data/MekaPS5/roms (via FTP)",
+        "",
+        "Porte PS5: Fernando Peralta",
+        "Nucleo MEKA: Omar Cornut (Bock) e colaboradores",
+    };
+    return info_screen("SOBRE", lines, (int)(sizeof(lines) / sizeof(lines[0])));
+}
+
+static int screen_soon(const char* title)
+{
+    static const char* const lines[] = {
+        "Esta secao ainda esta em desenvolvimento.",
+        "",
+        "Em breve: ajustes de video/audio/controles",
+        "e gerenciamento de saves/states.",
+    };
+    return info_screen(title, lines, (int)(sizeof(lines) / sizeof(lines[0])));
+}
+
+//-----------------------------------------------------------------------------
+// HOME: fundo assado + realce do item selecionado. Dispatch das acoes.
+//-----------------------------------------------------------------------------
+enum { MI_INICIAR = 0, MI_BIBLIOTECA, MI_OPCOES, MI_SALVAMENTOS, MI_SOBRE, MI_SAIR, MI_COUNT };
+
+// Retangulos dos cards (medidos no mockup 1920x1080): x=48 w=512 h=87, y=360+i*100
+#define CARD_X 48
+#define CARD_W 512
+#define CARD_H 87
+#define CARD_Y0 360
+#define CARD_PITCH 100
+
+static void draw_home(int sel)
+{
+    blit_bg();
+    int x = CARD_X, y = CARD_Y0 + sel * CARD_PITCH;
+    uint16_t c = (sel == MI_SAIR) ? C_RED : C_CYAN;
+    rect_outline(x - 5, y - 5, CARD_W + 10, CARD_H + 10, 3, C_CYAN_DIM);
+    rect_outline(x - 1, y - 1, CARD_W + 2,  CARD_H + 2,  5, c);
+}
+
+int MekaPS5_SelectAndLoadROM(void)
+{
+    MekaPS5_Logf("[sel] MekaPS5_SelectAndLoadROM inicio (HOME tematica)");
+
+    if (!ensure_buffers())
+        return 1;
+
+    // Garante a saida de video do PAL antes de apresentar.
+    VideoSDL2_EnsureDisplay();
+    PAL_VideoSetSourceSize(FB_W, FB_H, PAL_PIXFMT_RGB565);
+    MekaPS5_Logf("[sel] source %dx%d; entrando na HOME", FB_W, FB_H);
+
+    int sel = MI_INICIAR;
+    int prev_up = 0, prev_down = 0, prev_cross = 0, prev_start = 0;
+    int hold_dir = 0, hold_frames = 0;
+    const int REPEAT_DELAY = 24, REPEAT_RATE = 7;
+
+    while (true)
+    {
+        if (pump_quit()) return 1;
+
+        Pad pad; read_pad(&pad);
+
         int step = 0;
-        if (up && !prev_up)       { step = -1; hold_dir = -1; hold_frames = 0; }
-        else if (down && !prev_down) { step = +1; hold_dir = +1; hold_frames = 0; }
-        else if ((hold_dir < 0 && up) || (hold_dir > 0 && down))
+        if (pad.up && !prev_up)         { step = -1; hold_dir = -1; hold_frames = 0; }
+        else if (pad.down && !prev_down){ step = +1; hold_dir = +1; hold_frames = 0; }
+        else if ((hold_dir < 0 && pad.up) || (hold_dir > 0 && pad.down))
         {
             if (++hold_frames >= REPEAT_DELAY
                 && ((hold_frames - REPEAT_DELAY) % REPEAT_RATE) == 0)
@@ -374,30 +661,63 @@ int MekaPS5_SelectAndLoadROM(void)
         }
         else hold_dir = 0;
 
-        if (step) sel += step;
-        if (btn && !prev_btn) chosen = true;
+        if (step)
+        {
+            sel += step;
+            if (sel < 0) sel = MI_COUNT - 1;
+            if (sel >= MI_COUNT) sel = 0;
+        }
 
-        prev_up = up; prev_down = down; prev_btn = btn;
+        const bool confirm = (pad.cross && !prev_cross);
+        const bool quick_exit = (pad.start && !prev_start);
 
-        if (sel < 0) sel = s_count - 1;
-        if (sel >= s_count) sel = 0;
-        if (sel < top) top = sel;
-        if (sel >= top + visible) top = sel - visible + 1;
+        prev_up = pad.up; prev_down = pad.down; prev_cross = pad.cross; prev_start = pad.start;
 
-        if (chosen)
-            break;
+        if (quick_exit)
+            return 1;
 
-        render(sel, top);
-        PAL_VideoPresent(s_fb, SEL_W, SEL_H, SEL_W * 2);
+        if (confirm)
+        {
+            MekaPS5_Logf("[sel] HOME confirmou item %d", sel);
+            switch (sel)
+            {
+            case MI_INICIAR:
+            {
+                scan_roms();
+                if (s_count > 0) { load_rom(0); return 0; }
+                // sem ROMs: abre a BIBLIOTECA (mostra onde copiar por FTP)
+                int r = run_rom_list();
+                if (r >= 0) { load_rom(r); return 0; }
+                if (r == -2) return 1;
+                break;
+            }
+            case MI_BIBLIOTECA:
+            {
+                int r = run_rom_list();
+                if (r >= 0) { load_rom(r); return 0; }
+                if (r == -2) return 1;
+                break; // -1: volta para HOME
+            }
+            case MI_OPCOES:
+                if (screen_soon("OPCOES") == -2) return 1;
+                break;
+            case MI_SALVAMENTOS:
+                if (screen_soon("SALVAMENTOS") == -2) return 1;
+                break;
+            case MI_SOBRE:
+                if (screen_sobre() == -2) return 1;
+                break;
+            case MI_SAIR:
+                return 1;
+            }
+            // Ao voltar de uma subtela, reaplica o tamanho de origem da HOME.
+            PAL_VideoSetSourceSize(FB_W, FB_H, PAL_PIXFMT_RGB565);
+        }
+
+        draw_home(sel);
+        present();
         SDL_Delay(16);
     }
-
-    // Carrega a ROM escolhida (caminho completo ja resolvido na varredura).
-    snprintf(g_env.Paths.MediaImageFile, sizeof(g_env.Paths.MediaImageFile),
-             "%s", s_roms[sel].path);
-    MekaPS5_Logf("[sel] carregando ROM: %s", g_env.Paths.MediaImageFile);
-    Load_ROM(LOAD_MODE_COMMANDLINE, true);
-    return 0;
 }
 
 #endif // MEKA_SDL2

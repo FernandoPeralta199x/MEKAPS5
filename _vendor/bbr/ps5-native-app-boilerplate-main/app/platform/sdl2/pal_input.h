@@ -22,6 +22,11 @@ extern "C" {
 #define PAL_PAD_RESET     7
 #define PAL_PAD_MAP_MAX   8
 
+// Botoes extra, so para a UI do player (seletor). Fora do range INPUT_MAP_*
+// usado pelo core, para nao colidir.
+#define PAL_PAD_TRIANGLE  100
+#define PAL_PAD_CIRCLE    101
+
 // Inicializa o subsistema de controle e abre os controles conectados.
 void PAL_InputInit(void);
 

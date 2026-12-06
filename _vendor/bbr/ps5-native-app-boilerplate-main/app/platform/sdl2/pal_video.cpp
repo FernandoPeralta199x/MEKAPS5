@@ -175,6 +175,16 @@ void rebuild_maps(void)
     free(s_colmap); free(s_rowmap);
     s_colmap = (int*)malloc(sizeof(int) * (s_dst_w > 0 ? s_dst_w : 1));
     s_rowmap = (int*)malloc(sizeof(int) * (s_dst_h > 0 ? s_dst_h : 1));
+    if (!s_colmap || !s_rowmap)
+    {
+        // Sem memoria para os LUTs: zera o retangulo de destino para que o
+        // laco de Present nao desreferencie ponteiros nulos (fica em preto).
+        free(s_colmap); s_colmap = nullptr;
+        free(s_rowmap); s_rowmap = nullptr;
+        s_dst_w = s_dst_h = 0;
+        MekaPS5_Logf("[video/ps5] rebuild_maps: malloc dos LUTs falhou");
+        return;
+    }
     for (int i = 0; i < s_dst_w; i++)
         s_colmap[i] = (s_dst_w > 0) ? (i * s_src_w / s_dst_w) : 0;
     for (int i = 0; i < s_dst_h; i++)

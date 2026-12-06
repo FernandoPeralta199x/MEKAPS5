@@ -156,6 +156,10 @@ int PAL_InputDigital(int player, int map_index)
         return Btn(SCE_PAD_BTN_OPTIONS) ? 1 : 0;
     case PAL_PAD_RESET:
         return (Btn(SCE_PAD_BTN_L1) && Btn(SCE_PAD_BTN_R1)) ? 1 : 0;
+    case PAL_PAD_TRIANGLE:
+        return Btn(SCE_PAD_BTN_TRIANGLE) ? 1 : 0;
+    case PAL_PAD_CIRCLE:
+        return Btn(SCE_PAD_BTN_CIRCLE) ? 1 : 0;
     default:
         return 0;
     }

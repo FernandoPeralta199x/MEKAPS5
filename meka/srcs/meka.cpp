@@ -470,8 +470,14 @@ int main(int argc, char **argv)
 
     // Load ROM from command line if necessary
 #ifdef MEKA_SDL2
-    // PS5: sem linha de comando. Mostra o seletor de ROM (menu SDL2).
-    MekaPS5_SelectAndLoadROM();
+    // PS5: sem linha de comando. Mostra a HOME/seletor de ROM (menu SDL2).
+    // Retorno != 0 = usuario escolheu SAIR (ou nenhuma ROM): encerra o titulo
+    // sem entrar no Main_Loop (que assumiria uma ROM carregada).
+    if (MekaPS5_SelectAndLoadROM() != 0)
+    {
+        g_env.state = MEKA_STATE_SHUTDOWN;
+        return (0);
+    }
 #else
     Load_ROM_Command_Line();
 #endif
